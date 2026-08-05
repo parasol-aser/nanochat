@@ -5,6 +5,55 @@ import math
 import torch
 import torch.distributed as dist
 
+
+@torch.no_grad()
+def evaluate_mtp(model, batches, steps, variant):
+    """
+    Greedy multi-token prediction metrics for MTP experiments (see dev/mtp_single_softmax_proposal.md).
+
+    For each position, the model proposes two tokens per forward pass:
+    - 'wce' (Variant A): top-1 of the softmax -> t+1, top-2 -> t+2
+    - 'rot' (Variant B): argmax of frame 1 -> t+1, argmax of frame 2 -> t+2
+
+    Returns a dict with:
+    - top1_acc: greedy next-token accuracy (capability check, comparable to baseline)
+    - second_acc: accuracy of the proposed t+2 token
+    - pair_acc: both tokens correct — this is the greedy speculative acceptance rate,
+      i.e. the fraction of forward passes that would emit 2 tokens instead of 1.
+      Expected decode speedup factor is approximately 1 + pair_acc.
+    """
+    device = model.get_device()
+    # counters: [top1_correct, n_valid1, second_correct, pair_correct, n_valid2]
+    counts = torch.zeros(5, dtype=torch.int64, device=device)
+    batch_iter = iter(batches)
+    for _ in range(steps):
+        x, y = next(batch_iter)
+        logits1, logits2 = model(x, mtp=(variant, 0.0))
+        pred1 = logits1.argmax(dim=-1)
+        if variant == 'wce':
+            pred2 = logits1.topk(2, dim=-1).indices[..., 1] # second-highest probability token
+        else:
+            pred2 = logits2.argmax(dim=-1)
+        y2 = torch.cat([y[:, 1:], y.new_full((y.size(0), 1), -1)], dim=1) # t+2 targets
+        valid1 = y >= 0
+        valid2 = valid1 & (y2 >= 0)
+        top1_ok = (pred1 == y) & valid1
+        second_ok = (pred2 == y2) & valid2
+        counts[0] += top1_ok.sum()
+        counts[1] += valid1.sum()
+        counts[2] += second_ok.sum()
+        counts[3] += (top1_ok & second_ok).sum()
+        counts[4] += valid2.sum()
+    if dist.is_initialized():
+        dist.all_reduce(counts, op=dist.ReduceOp.SUM)
+    counts = counts.tolist()
+    n1, n2 = max(counts[1], 1), max(counts[4], 1)
+    return {
+        "top1_acc": counts[0] / n1,
+        "second_acc": counts[2] / n2,
+        "pair_acc": counts[3] / n2,
+    }
+
 @torch.no_grad()
 def evaluate_bpb(model, batches, steps, token_bytes):
     """

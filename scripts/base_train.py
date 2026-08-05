@@ -30,7 +30,7 @@ from nanochat.dataloader import tokenizing_distributed_data_loader_bos_bestfit, 
 from nanochat.common import compute_init, compute_cleanup, print0, DummyWandb, print_banner, get_base_dir, autodetect_device_type, get_peak_flops, COMPUTE_DTYPE, COMPUTE_DTYPE_REASON, is_ddp_initialized
 from nanochat.tokenizer import get_tokenizer, get_token_bytes
 from nanochat.checkpoint_manager import save_checkpoint, load_checkpoint
-from nanochat.loss_eval import evaluate_bpb
+from nanochat.loss_eval import evaluate_bpb, evaluate_mtp
 from nanochat.engine import Engine
 from nanochat.flash_attention import HAS_FA3
 from scripts.base_eval import evaluate_core
@@ -68,6 +68,9 @@ parser.add_argument("--warmup-steps", type=int, default=40, help="number of step
 parser.add_argument("--warmdown-ratio", type=float, default=0.65, help="ratio of iterations for LR warmdown")
 parser.add_argument("--final-lr-frac", type=float, default=0.05, help="final LR as fraction of initial LR")
 parser.add_argument("--resume-from-step", type=int, default=-1, help="resume training from this step (-1 = disable)")
+# Multi-token prediction experiment (see dev/mtp_single_softmax_proposal.md)
+parser.add_argument("--mtp-variant", type=str, default="none", choices=["none", "wce", "rot"], help="MTP variant: wce=weighted CE on single softmax (A), rot=fixed-rotation second readout frame (B)")
+parser.add_argument("--mtp-weight", type=float, default=0.1, help="weight of the t+2 prediction loss (w2/lambda)")
 # Evaluation
 parser.add_argument("--eval-every", type=int, default=250, help="evaluate val bpb every N steps (-1 = disable)")
 parser.add_argument("--eval-tokens", type=int, default=80*524288, help="number of tokens to evaluate val loss on")
@@ -79,6 +82,7 @@ parser.add_argument("--save-every", type=int, default=-1, help="save checkpoints
 parser.add_argument("--model-tag", type=str, default=None, help="override model tag for checkpoint directory name")
 args = parser.parse_args()
 user_config = vars(args).copy()  # for logging
+mtp = None if args.mtp_variant == "none" else (args.mtp_variant, args.mtp_weight)
 # -----------------------------------------------------------------------------
 # Compute init and wandb logging
 
@@ -394,6 +398,7 @@ if not resuming:
     val_bpb = None # will be set if eval_every > 0
     min_val_bpb = float("inf")
     smooth_train_loss = 0 # EMA of training loss
+    smooth_mtp_loss = 0 # EMA of the MTP (t+2) loss component, only used when mtp is active
     total_training_time = 0 # total wall-clock time of training
 else:
     step = meta_data["step"]
@@ -401,6 +406,7 @@ else:
     val_bpb = meta_data["val_bpb"]
     min_val_bpb = loop_state["min_val_bpb"]
     smooth_train_loss = loop_state["smooth_train_loss"]
+    smooth_mtp_loss = loop_state.get("smooth_mtp_loss", 0)
     total_training_time = loop_state["total_training_time"]
 
 # Figure out the needed gradient accumulation micro-steps to reach the desired total batch size per step
@@ -422,17 +428,26 @@ while True:
         model.eval()
         val_loader = build_val_loader()
         eval_steps = args.eval_tokens // (args.device_batch_size * args.max_seq_len * ddp_world_size)
+        mtp_metrics = None
         with disable_fp8(model):
             val_bpb = evaluate_bpb(model, val_loader, eval_steps, token_bytes)
+            if mtp is not None:
+                # a few million tokens is plenty for accuracy metrics; val_loader continues past the bpb batches
+                mtp_eval_steps = min(eval_steps, max(1, 4 * 2**20 // (args.device_batch_size * args.max_seq_len * ddp_world_size)))
+                mtp_metrics = evaluate_mtp(model, val_loader, mtp_eval_steps, args.mtp_variant)
         print0(f"Step {step:05d} | Validation bpb: {val_bpb:.6f}")
         if val_bpb < min_val_bpb:
             min_val_bpb = val_bpb
-        wandb_run.log({
+        log_data = {
             "step": step,
             "total_training_flops": flops_so_far,
             "total_training_time": total_training_time,
             "val/bpb": val_bpb,
-        })
+        }
+        if mtp_metrics is not None:
+            print0(f"Step {step:05d} | MTP top1 acc: {mtp_metrics['top1_acc']:.4f} | second acc: {mtp_metrics['second_acc']:.4f} | pair acc (greedy acceptance): {mtp_metrics['pair_acc']:.4f}")
+            log_data.update({f"val/mtp_{k}": v for k, v in mtp_metrics.items()})
+        wandb_run.log(log_data)
         model.train()
 
     # once in a while: estimate the CORE metric (all ranks participate)
@@ -492,6 +507,7 @@ while True:
                 "loop_state": { # all loop state (other than step) so that we can resume training
                     "min_val_bpb": min_val_bpb,
                     "smooth_train_loss": smooth_train_loss,
+                    "smooth_mtp_loss": smooth_mtp_loss,
                     "total_training_time": total_training_time,
                 },
             },
@@ -508,8 +524,13 @@ while True:
     synchronize()
     t0 = time.time()
     for micro_step in range(grad_accum_steps):
-        loss = model(x, y)
-        train_loss = loss.detach() # for logging
+        if mtp is None:
+            loss = model(x, y)
+            train_loss = loss.detach() # for logging
+        else:
+            loss, ntp_loss, mtp_loss = model(x, y, mtp=mtp)
+            train_loss = ntp_loss # log the NTP component so loss curves stay comparable to baseline runs
+            train_mtp_loss = mtp_loss
         loss = loss / grad_accum_steps # each .backward() is a grad sum => normalize loss here
         if scaler is not None:
             scaler.scale(loss).backward()
@@ -548,6 +569,10 @@ while True:
     ema_beta = 0.9 # EMA decay factor for some smoothing just for nicer logging
     smooth_train_loss = ema_beta * smooth_train_loss + (1 - ema_beta) * train_loss_f # EMA the training loss
     debiased_smooth_loss = smooth_train_loss / (1 - ema_beta**(step + 1)) # debias the EMA
+    mtp_str = ""
+    if mtp is not None:
+        smooth_mtp_loss = ema_beta * smooth_mtp_loss + (1 - ema_beta) * train_mtp_loss.item()
+        mtp_str = f" | mtp: {smooth_mtp_loss / (1 - ema_beta**(step + 1)):.4f}"
     pct_done = 100 * step / num_iterations
     tok_per_sec = int(total_batch_size / dt)
     flops_per_sec = num_flops_per_token * total_batch_size / dt
@@ -564,7 +589,7 @@ while True:
     else:
         eta_str = ""
     epoch = f"{dataloader_state_dict['epoch']} pq: {dataloader_state_dict['pq_idx']} rg: {dataloader_state_dict['rg_idx']}"
-    print0(f"step {step:05d}/{num_iterations:05d} ({pct_done:.2f}%) | loss: {debiased_smooth_loss:.6f} | lrm: {lrm:.2f} | dt: {dt * 1000:.2f}ms | tok/sec: {tok_per_sec:,} | bf16_mfu: {mfu:.2f} | epoch: {epoch} | total time: {total_training_time/60:.2f}m{eta_str}")
+    print0(f"step {step:05d}/{num_iterations:05d} ({pct_done:.2f}%) | loss: {debiased_smooth_loss:.6f}{mtp_str} | lrm: {lrm:.2f} | dt: {dt * 1000:.2f}ms | tok/sec: {tok_per_sec:,} | bf16_mfu: {mfu:.2f} | epoch: {epoch} | total time: {total_training_time/60:.2f}m{eta_str}")
     if step % 100 == 0:
         log_data = {
             "step": step,
@@ -577,6 +602,8 @@ while True:
             "train/mfu": mfu,
             "train/epoch": epoch,
         }
+        if mtp is not None:
+            log_data["train/mtp_loss"] = smooth_mtp_loss / (1 - ema_beta**(step + 1))
         wandb_run.log(log_data)
 
     # state update

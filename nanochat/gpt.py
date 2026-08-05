@@ -64,6 +64,15 @@ def apply_rotary_emb(x, cos, sin):
     y2 = x1 * (-sin) + x2 * cos
     return torch.cat([y1, y2], 3)
 
+def rotate_features(x, cos, sin):
+    """Fixed rotation of the feature (last) dimension, used for MTP offset readout frames.
+    Same math as apply_rotary_emb but position-independent: one fixed angle per 2D block."""
+    d = x.size(-1) // 2
+    x1, x2 = x[..., :d], x[..., d:]
+    y1 = x1 * cos + x2 * sin
+    y2 = x1 * (-sin) + x2 * cos
+    return torch.cat([y1, y2], -1)
+
 class CausalSelfAttention(nn.Module):
     def __init__(self, config, layer_idx):
         super().__init__()
@@ -199,6 +208,12 @@ class GPT(nn.Module):
         cos, sin = self._precompute_rotary_embeddings(self.rotary_seq_len, head_dim)
         self.register_buffer("cos", cos, persistent=False) # persistent=False means it's not saved to the checkpoint
         self.register_buffer("sin", sin, persistent=False)
+        # MTP readout rotation (fixed, RoPE-style, zero parameters): rotates the final hidden state
+        # into a second "reading frame" for predicting token t+2 through the shared lm_head.
+        # Non-persistent buffers => checkpoint format is unchanged whether or not MTP is used.
+        mtp_cos, mtp_sin = self._precompute_mtp_rotation()
+        self.register_buffer("mtp_cos", mtp_cos, persistent=False)
+        self.register_buffer("mtp_sin", mtp_sin, persistent=False)
 
     @torch.no_grad()
     def init_weights(self):
@@ -259,6 +274,10 @@ class GPT(nn.Module):
         cos, sin = self._precompute_rotary_embeddings(self.rotary_seq_len, head_dim)
         self.cos, self.sin = cos, sin
 
+        # MTP readout rotation
+        mtp_cos, mtp_sin = self._precompute_mtp_rotation()
+        self.mtp_cos, self.mtp_sin = mtp_cos, mtp_sin
+
         # Cast embeddings to COMPUTE_DTYPE: optimizer can tolerate reduced-precision
         # embeddings and it saves memory. Exception: fp16 requires fp32 embeddings
         # because GradScaler cannot unscale fp16 gradients.
@@ -282,6 +301,22 @@ class GPT(nn.Module):
         cos, sin = freqs.cos(), freqs.sin()
         cos, sin = cos.to(COMPUTE_DTYPE), sin.to(COMPUTE_DTYPE)
         cos, sin = cos[None, :, None, :], sin[None, :, None, :] # add batch and head dims for later broadcasting
+        return cos, sin
+
+    def _precompute_mtp_rotation(self, device=None):
+        """
+        Fixed rotation angles for the MTP second reading frame (one angle per 2D feature block).
+        RoPE-style geometric spread from pi/2 down to pi/200: high-angle blocks give the two
+        frames near-orthogonal separation, low-angle blocks stay near-identity so the model can
+        share features between frames. No learnable parameters.
+        """
+        if device is None:
+            device = self.transformer.wte.weight.device
+        half = self.config.n_embd // 2
+        idx = torch.arange(half, dtype=torch.float32, device=device)
+        theta = (torch.pi / 2) * (0.01 ** (idx / max(half - 1, 1)))
+        cos, sin = theta.cos(), theta.sin()
+        cos, sin = cos.to(COMPUTE_DTYPE), sin.to(COMPUTE_DTYPE)
         return cos, sin
 
     def _compute_window_sizes(self, config):
@@ -456,7 +491,26 @@ class GPT(nn.Module):
             group["initial_lr"] = group["lr"]
         return optimizer
 
-    def forward(self, idx, targets=None, kv_cache=None, loss_reduction='mean'):
+    def _compute_logits(self, x):
+        """Project final hidden states to softcapped fp32 logits over the (unpadded) vocab."""
+        softcap = 15 # smoothly cap the logits to the range [-softcap, softcap]
+        logits = self.lm_head(x) # (B, T, padded_vocab_size) <- very big tensor, large amount of memory
+        logits = logits[..., :self.config.vocab_size] # slice to remove padding
+        logits = logits.float() # switch to fp32 for logit softcap and loss computation
+        logits = softcap * torch.tanh(logits / softcap) # squash the logits
+        return logits
+
+    def forward(self, idx, targets=None, kv_cache=None, loss_reduction='mean', mtp=None):
+        """
+        mtp: optional multi-token prediction mode, a (variant, weight) tuple. See dev/mtp_single_softmax_proposal.md.
+        - variant 'wce': weighted CE on the single softmax (Variant A). Trains the same logits toward
+          both t+1 (weight 1) and t+2 (weight `weight`); order is carried by probability magnitude.
+        - variant 'rot': second readout frame (Variant B). A fixed rotation of the final hidden state is
+          passed through the shared lm_head to produce separate t+2 logits, trained with CE at `weight`.
+        With targets: returns (total_loss, ntp_loss_detached, mtp_loss_detached).
+        Without targets: returns (logits_t1, logits_t2) — for 'wce' these are the same tensor.
+        When mtp is None, behavior is identical to the original single-loss/logits forward.
+        """
         B, T = idx.size()
 
         # Grab the rotary embeddings for the current sequence length (they are of shape (1, seq_len, 1, head_dim/2))
@@ -508,20 +562,36 @@ class GPT(nn.Module):
         x = norm(x)
 
         # Forward the lm_head (compute logits)
-        softcap = 15 # smoothly cap the logits to the range [-softcap, softcap]
-        logits = self.lm_head(x) # (B, T, padded_vocab_size) <- very big tensor, large amount of memory
-        logits = logits[..., :self.config.vocab_size] # slice to remove padding
-        logits = logits.float() # switch to fp32 for logit softcap and loss computation
-        logits = softcap * torch.tanh(logits / softcap) # squash the logits
+        logits = self._compute_logits(x)
 
         if targets is not None:
             # training: given the targets, compute and return the loss
             # TODO experiment with chunked cross-entropy?
             loss = F.cross_entropy(logits.view(-1, logits.size(-1)), targets.view(-1), ignore_index=-1, reduction=loss_reduction)
-            return loss
+            if mtp is None:
+                return loss
+            # MTP: additionally train toward the t+2 token (targets shifted left by one, last column masked)
+            assert loss_reduction == 'mean', "MTP training only supports mean loss reduction"
+            variant, mtp_weight = mtp
+            targets2 = torch.cat([targets[:, 1:], targets.new_full((B, 1), -1)], dim=1)
+            if variant == 'wce':
+                # Variant A: same softmax carries both predictions, ordered by probability mass
+                logits2 = logits
+            elif variant == 'rot':
+                # Variant B: separate distribution read out through a fixed rotation of the hidden state
+                logits2 = self._compute_logits(rotate_features(x, self.mtp_cos, self.mtp_sin))
+            else:
+                raise ValueError(f"Unknown MTP variant: {variant}")
+            loss2 = F.cross_entropy(logits2.view(-1, logits2.size(-1)), targets2.view(-1), ignore_index=-1, reduction='mean')
+            total_loss = loss + mtp_weight * loss2
+            return total_loss, loss.detach(), loss2.detach()
         else:
             # inference: just return the logits directly
-            return logits
+            if mtp is None:
+                return logits
+            variant = mtp[0]
+            logits2 = logits if variant == 'wce' else self._compute_logits(rotate_features(x, self.mtp_cos, self.mtp_sin))
+            return logits, logits2
 
     @torch.inference_mode()
     def generate(self, tokens, max_tokens, temperature=1.0, top_k=None, seed=42):
